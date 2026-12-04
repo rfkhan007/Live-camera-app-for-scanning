@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Simple camera glyph inside the 66dp safe zone -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- body with lens cut-out (evenOdd) -->
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+        android:pathData="M38,38 L44,31 L64,31 L70,38 L76,38 C79.3,38 82,40.7 82,44 L82,70 C82,73.3 79.3,76 76,76 L32,76 C28.7,76 26,73.3 26,70 L26,44 C26,40.7 28.7,38 32,38 Z
+                          M54,45 C47.4,45 42,50.4 42,57 C42,63.6 47.4,69 54,69 C60.6,69 66,63.6 66,57 C66,50.4 60.6,45 54,45 Z" />
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M54,50 C57.9,50 61,53.1 61,57 C61,60.9 57.9,64 54,64 C50.1,64 47,60.9 47,57 C47,53.1 50.1,50 54,50 Z" />
+</vector>
