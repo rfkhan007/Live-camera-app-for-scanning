@@ -1,0 +1,739 @@
+"""
+SDCO Camera Link - Desktop
+Capture photos from your Android phone over Wi-Fi, see the live camera view,
+and save every photo straight into a folder on this computer.
+
+Copyrights: Arif SDCO SDC Bannu
+"""
+import io
+import json
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from tkinter import filedialog
+
+import customtkinter as ctk
+from PIL import Image, ImageOps
+
+APP_NAME = "SDCO Camera Link"
+COPYRIGHT = "Copyrights: Arif SDCO SDC Bannu"
+DEFAULT_PORT = 8765
+DISCOVERY_PORT = 45454
+
+# iOS system colours (light appearance)
+BG = "#F2F2F7"
+CARD = "#FFFFFF"
+LABEL = "#000000"
+SECONDARY = "#8E8E93"
+FILL = "#E9E9EE"
+FILL_HOVER = "#DCDCE1"
+BLUE = "#007AFF"
+BLUE_DOWN = "#0062CC"
+GREEN = "#34C759"
+ORANGE = "#FF9500"
+RED = "#FF3B30"
+TRAY = "#1C1C1E"
+
+if sys.platform.startswith("win"):
+    FONT_FAMILY = "Segoe UI"
+elif sys.platform == "darwin":
+    FONT_FAMILY = "SF Pro Text"
+else:
+    FONT_FAMILY = "Helvetica"
+
+
+# ----------------------------------------------------------------- settings
+def settings_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, APP_NAME, "settings.json")
+
+
+def load_settings():
+    data = {
+        "folder": os.path.join(os.path.expanduser("~"), "Pictures", "Camera Link"),
+        "prefix": "IMG",
+        "host": "",
+        "code": "",
+    }
+    try:
+        with open(settings_path(), "r", encoding="utf-8") as f:
+            data.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return data
+
+
+def save_settings(data):
+    try:
+        os.makedirs(os.path.dirname(settings_path()), exist_ok=True)
+        with open(settings_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- network
+def local_broadcast_addrs():
+    addrs = {"255.255.255.255"}
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip.startswith("127."):
+                continue
+            p = ip.split(".")
+            if len(p) == 4:
+                addrs.add(".".join(p[:3] + ["255"]))
+    except OSError:
+        pass
+    return addrs
+
+
+def discover_phones(timeout=1.8):
+    """Broadcast on the LAN and collect replies from Camera Link phones."""
+    found = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.settimeout(0.25)
+        s.bind(("", 0))
+        for _ in range(2):
+            for addr in local_broadcast_addrs():
+                try:
+                    s.sendto(b"SDCO_DISCOVER", (addr, DISCOVERY_PORT))
+                except OSError:
+                    pass
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                data, (ip, _) = s.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            parts = data.decode("utf-8", "ignore").split("|")
+            if len(parts) >= 3 and parts[0] == "SDCO_HERE":
+                try:
+                    port = int(parts[2])
+                except ValueError:
+                    port = DEFAULT_PORT
+                found[ip] = (parts[1], port)
+    finally:
+        s.close()
+    return found
+
+
+def parse_host(text):
+    text = text.strip().replace("http://", "").rstrip("/")
+    if ":" in text:
+        host, port = text.rsplit(":", 1)
+        try:
+            return host, int(port)
+        except ValueError:
+            return host, DEFAULT_PORT
+    return text, DEFAULT_PORT
+
+
+class PhoneClient:
+    def __init__(self, host, port, code):
+        self.base = f"http://{host}:{port}"
+        self.code = code
+        self.headers = {"X-Pair-Code": code, "X-Client-Name": socket.gethostname()}
+
+    def url(self, path, **params):
+        params["code"] = self.code
+        return f"{self.base}{path}?{urllib.parse.urlencode(params)}"
+
+    def get(self, path, timeout=5, **params):
+        req = urllib.request.Request(self.url(path, **params), headers=self.headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), r.headers.get("Content-Type", "")
+
+    def open_stream(self):
+        req = urllib.request.Request(self.url("/stream"), headers=self.headers)
+        return urllib.request.urlopen(req, timeout=6)
+
+
+def safe_prefix(text):
+    text = re.sub(r"[^A-Za-z0-9 _\-]", "", text or "").strip()
+    return text or "IMG"
+
+
+# --------------------------------------------------------------------- app
+class App(ctk.CTk):
+    def __init__(self):
+        ctk.set_appearance_mode("light")
+        super().__init__()
+        self.title(APP_NAME)
+        self.geometry("1220x800")
+        self.minsize(1000, 680)
+        self.configure(fg_color=BG)
+        icon = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))),
+                            "app.ico")
+        if sys.platform.startswith("win") and os.path.exists(icon):
+            try:
+                self.iconbitmap(icon)
+            except Exception:
+                pass
+
+        self.settings = load_settings()
+        self.ui_queue = queue.Queue()
+        self.client = None
+        self.session = 0
+        self.connected = False
+        self.connecting = False
+        self.link_ok = True
+        self.capturing = False
+        self.found = {}
+        self.thumbs = []
+        self.saved_count = 0
+        self.preview_size = (900, 560)
+        self.frame_lock = threading.Lock()
+        self.latest_frame = None
+        self.frame_new = False
+        self._toast_job = None
+        self._preview_img = None
+
+        self._build()
+        self.bind("<space>", self._key_capture)
+        self.bind("<Return>", self._key_capture)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(25, self._tick)
+
+    # ------------------------------------------------------------ helpers
+    @staticmethod
+    def F(size, weight="normal"):
+        return ctk.CTkFont(family=FONT_FAMILY, size=size, weight=weight)
+
+    def ui(self, fn):
+        self.ui_queue.put(fn)
+
+    def _section(self, parent, title):
+        ctk.CTkLabel(parent, text=title.upper(), font=self.F(12), text_color=SECONDARY,
+                     anchor="w").pack(fill="x", padx=14, pady=(18, 6))
+        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=14)
+        card.pack(fill="x")
+        return card
+
+    def _field_label(self, card, text):
+        ctk.CTkLabel(card, text=text, font=self.F(13), text_color=SECONDARY,
+                     anchor="w").pack(fill="x", padx=16, pady=(12, 4))
+
+    def _entry(self, card, placeholder, value=""):
+        e = ctk.CTkEntry(card, placeholder_text=placeholder, height=40, corner_radius=10,
+                         border_width=0, fg_color=FILL, text_color=LABEL, font=self.F(15))
+        e.pack(fill="x", padx=16)
+        if value:
+            e.insert(0, value)
+        return e
+
+    def _button(self, parent, text, cmd, primary=True, height=44):
+        return ctk.CTkButton(
+            parent, text=text, command=cmd, height=height, corner_radius=height // 2,
+            fg_color=BLUE if primary else FILL,
+            hover_color=BLUE_DOWN if primary else FILL_HOVER,
+            text_color="white" if primary else BLUE, font=self.F(15, "bold"))
+
+    # -------------------------------------------------------------- build
+    def _build(self):
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        side = ctk.CTkScrollableFrame(self, width=330, fg_color=BG, corner_radius=0)
+        side.grid(row=0, column=0, sticky="ns", padx=(20, 6), pady=(18, 0))
+        main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        main.grid(row=0, column=1, sticky="nsew", padx=(6, 20), pady=(18, 0))
+        ctk.CTkLabel(self, text=COPYRIGHT, font=self.F(12), text_color=SECONDARY).grid(
+            row=1, column=0, columnspan=2, pady=(8, 10))
+
+        # --- sidebar
+        ctk.CTkLabel(side, text="Camera Link", font=self.F(30, "bold"), text_color=LABEL,
+                     anchor="w").pack(fill="x", padx=14)
+        ctk.CTkLabel(side, text="Capture from your Android phone over Wi-Fi",
+                     font=self.F(13), text_color=SECONDARY, anchor="w").pack(fill="x", padx=14)
+
+        phone = self._section(side, "Phone")
+        self.find_btn = self._button(phone, "Find Phones", self.find_phones, primary=False, height=38)
+        self.find_btn.pack(fill="x", padx=16, pady=(14, 8))
+        self.device_menu = ctk.CTkOptionMenu(
+            phone, values=["No phones found yet"], command=self._pick_device, height=38,
+            corner_radius=10, fg_color=FILL, button_color=FILL, button_hover_color=FILL_HOVER,
+            text_color=LABEL, dropdown_fg_color=CARD, dropdown_text_color=LABEL,
+            dropdown_hover_color=FILL, font=self.F(14), dropdown_font=self.F(14),
+            dynamic_resizing=False)
+        self.device_menu.pack(fill="x", padx=16)
+        self._field_label(phone, "IP address (shown on the phone)")
+        self.ip_entry = self._entry(phone, "e.g. 192.168.1.20", self.settings.get("host", ""))
+        self._field_label(phone, "Pairing code")
+        self.code_entry = self._entry(phone, "6-digit code", self.settings.get("code", ""))
+        self.connect_btn = self._button(phone, "Connect", self.toggle_connect)
+        self.connect_btn.pack(fill="x", padx=16, pady=16)
+
+        save = self._section(side, "Save To")
+        self.folder_label = ctk.CTkLabel(save, text=self.settings["folder"], font=self.F(13),
+                                         text_color=LABEL, anchor="w", justify="left",
+                                         wraplength=290)
+        self.folder_label.pack(fill="x", padx=16, pady=(14, 8))
+        row = ctk.CTkFrame(save, fg_color="transparent")
+        row.pack(fill="x", padx=16)
+        self._button(row, "Change…", self.choose_folder, primary=False, height=36).pack(
+            side="left", expand=True, fill="x", padx=(0, 5))
+        self._button(row, "Open Folder", self.open_folder, primary=False, height=36).pack(
+            side="left", expand=True, fill="x", padx=(5, 0))
+        self._field_label(save, "File name prefix")
+        self.prefix_entry = self._entry(save, "IMG", self.settings.get("prefix", "IMG"))
+        self.prefix_entry.bind("<KeyRelease>", lambda e: self.settings.__setitem__(
+            "prefix", self.prefix_entry.get()))
+        ctk.CTkLabel(save, text="Saved as PREFIX_YYYYMMDD_HHMMSS.jpg", font=self.F(12),
+                     text_color=SECONDARY, anchor="w").pack(fill="x", padx=16, pady=(6, 14))
+
+        cam = self._section(side, "Phone Camera")
+        self._field_label(cam, "Flash")
+        self.flash_seg = ctk.CTkSegmentedButton(
+            cam, values=["Off", "Auto", "On"], command=self._flash_changed, height=34,
+            corner_radius=9, fg_color=FILL, selected_color=CARD, selected_hover_color=CARD,
+            unselected_color=FILL, unselected_hover_color=FILL_HOVER, text_color=LABEL,
+            font=self.F(13, "bold"))
+        self.flash_seg.set("Off")
+        self.flash_seg.pack(fill="x", padx=16)
+        self._button(cam, "Flip Camera", self.flip_camera, primary=False, height=38).pack(
+            fill="x", padx=16, pady=14)
+
+        ctk.CTkLabel(side, text="Tip: press Space to capture. Photos taken with the phone's\n"
+                                "own shutter button are saved here too.",
+                     font=self.F(12), text_color=SECONDARY, justify="left",
+                     anchor="w").pack(fill="x", padx=14, pady=(14, 20))
+
+        # --- main column
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(1, weight=1)
+
+        status = ctk.CTkFrame(main, fg_color=CARD, corner_radius=16, height=52)
+        status.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        self.status_dot = ctk.CTkLabel(status, text="●", font=self.F(16), text_color=SECONDARY)
+        self.status_dot.pack(side="left", padx=(16, 6), pady=12)
+        self.status_text = ctk.CTkLabel(status, text="Not connected", font=self.F(15, "bold"),
+                                        text_color=LABEL)
+        self.status_text.pack(side="left")
+        self.fps_label = ctk.CTkLabel(status, text="", font=self.F(13), text_color=SECONDARY)
+        self.fps_label.pack(side="right", padx=16)
+
+        camera_card = ctk.CTkFrame(main, fg_color=TRAY, corner_radius=24)
+        camera_card.grid(row=1, column=0, sticky="nsew")
+        camera_card.grid_columnconfigure(0, weight=1)
+        camera_card.grid_rowconfigure(0, weight=1)
+
+        self.preview = ctk.CTkFrame(camera_card, fg_color="#000000", corner_radius=20)
+        self.preview.grid(row=0, column=0, sticky="nsew", padx=10, pady=(10, 0))
+        self._blank = ctk.CTkImage(light_image=Image.new("RGB", (1, 1), "black"), size=(1, 1))
+        self.preview_label = ctk.CTkLabel(
+            self.preview, text="No live view\nConnect to your phone to begin",
+            font=self.F(16), text_color=SECONDARY, image=self._blank)
+        self.preview_label.place(relx=0.5, rely=0.5, anchor="center")
+        self.preview.bind("<Configure>", self._preview_resized)
+
+        self.toast = ctk.CTkLabel(self.preview, text="", font=self.F(14, "bold"),
+                                  text_color="white", fg_color="#2C2C2E", corner_radius=16,
+                                  height=34)
+
+        tray = ctk.CTkFrame(camera_card, fg_color=TRAY, height=118)
+        tray.grid(row=1, column=0, sticky="ew", padx=10, pady=10)
+        tray.grid_columnconfigure((0, 2), weight=1, uniform="side")
+        tray.grid_columnconfigure(1, weight=0)
+
+        self.thumb_row = ctk.CTkFrame(tray, fg_color=TRAY)
+        self.thumb_row.grid(row=0, column=0, sticky="w", padx=8)
+        ctk.CTkLabel(self.thumb_row, text="Recent photos appear here", font=self.F(12),
+                     text_color=SECONDARY).pack(side="left")
+
+        ring = ctk.CTkFrame(tray, width=82, height=82, corner_radius=41, fg_color="white")
+        ring.grid(row=0, column=1, pady=14)
+        ring.grid_propagate(False)
+        self.shutter = ctk.CTkButton(ring, text="", width=66, height=66, corner_radius=33,
+                                     fg_color="white", hover_color="#E5E5EA", border_width=3,
+                                     border_color=TRAY, command=self.capture)
+        self.shutter.place(relx=0.5, rely=0.5, anchor="center")
+
+        info = ctk.CTkFrame(tray, fg_color=TRAY)
+        info.grid(row=0, column=2, sticky="e", padx=12)
+        self.count_label = ctk.CTkLabel(info, text="0 saved", font=self.F(17, "bold"),
+                                        text_color="white", anchor="e")
+        self.count_label.pack(fill="x")
+        self.last_label = ctk.CTkLabel(info, text="PHOTO", font=self.F(12, "bold"),
+                                       text_color="#FFD60A", anchor="e")
+        self.last_label.pack(fill="x")
+
+    # ---------------------------------------------------------- UI loop
+    def _tick(self):
+        while True:
+            try:
+                fn = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as exc:  # keep the UI alive
+                print("UI error:", exc)
+        img = None
+        with self.frame_lock:
+            if self.frame_new:
+                img, self.frame_new = self.latest_frame, False
+        if img is not None and self.connected:
+            self._preview_img = ctk.CTkImage(light_image=img, size=img.size)
+            self.preview_label.configure(image=self._preview_img, text="")
+        self.after(25, self._tick)
+
+    def _preview_resized(self, event):
+        self.preview_size = (max(50, event.width - 8), max(50, event.height - 8))
+
+    def show_toast(self, text, ms=2400):
+        self.toast.configure(text=f"   {text}   ")
+        self.toast.place(relx=0.5, y=18, anchor="n")
+        self.toast.lift()
+        if self._toast_job:
+            self.after_cancel(self._toast_job)
+        self._toast_job = self.after(ms, self.toast.place_forget)
+
+    def _set_status(self, text, color):
+        self.status_text.configure(text=text)
+        self.status_dot.configure(text_color=color)
+
+    def _key_capture(self, _event):
+        w = self.focus_get()
+        if w is not None and w.winfo_class() in ("Entry", "TEntry"):
+            return
+        self.capture()
+
+    # --------------------------------------------------------- discovery
+    def find_phones(self):
+        self.find_btn.configure(state="disabled", text="Searching…")
+
+        def work():
+            try:
+                found = discover_phones()
+            except OSError:
+                found = {}
+            self.ui(lambda: self._found(found))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _found(self, found):
+        self.find_btn.configure(state="normal", text="Find Phones")
+        self.found = {f"{name}  ({ip})": (ip, port) for ip, (name, port) in found.items()}
+        if not self.found:
+            self.device_menu.configure(values=["No phones found yet"])
+            self.device_menu.set("No phones found yet")
+            self.show_toast("No phones found - type the IP shown on the phone")
+            return
+        labels = list(self.found)
+        self.device_menu.configure(values=labels)
+        self.device_menu.set(labels[0])
+        self._pick_device(labels[0])
+        self.show_toast(f"Found {len(labels)} phone(s)")
+
+    def _pick_device(self, label):
+        if label not in self.found:
+            return
+        ip, port = self.found[label]
+        self.ip_entry.delete(0, "end")
+        self.ip_entry.insert(0, ip if port == DEFAULT_PORT else f"{ip}:{port}")
+        self.code_entry.focus_set()
+
+    # -------------------------------------------------------- connection
+    def toggle_connect(self):
+        if self.connected or self.connecting:
+            self.disconnect()
+            return
+        host_text = self.ip_entry.get().strip()
+        code = self.code_entry.get().strip().replace(" ", "")
+        if not host_text:
+            self.show_toast("Enter the phone's IP address")
+            return
+        if not code:
+            self.show_toast("Enter the pairing code shown on the phone")
+            return
+        host, port = parse_host(host_text)
+        self.session += 1
+        sid = self.session
+        self.connecting = True
+        self._set_status("Connecting…", ORANGE)
+        self.connect_btn.configure(text="Cancel", fg_color=FILL, text_color=RED,
+                                   hover_color=FILL_HOVER)
+
+        def work():
+            client = PhoneClient(host, port, code)
+            try:
+                _, body, _ = client.get("/pair", timeout=5)
+                info = json.loads(body.decode("utf-8") or "{}")
+            except urllib.error.HTTPError as e:
+                msg = "Wrong pairing code" if e.code == 403 else f"Phone error ({e.code})"
+                self.ui(lambda: self._connect_failed(sid, msg))
+                return
+            except Exception:
+                self.ui(lambda: self._connect_failed(
+                    sid, "Phone not reachable - same Wi-Fi? App open?"))
+                return
+            self.ui(lambda: self._on_connected(sid, client, info.get("name", "Android phone"),
+                                               host_text, code))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _connect_failed(self, sid, msg):
+        if sid != self.session:
+            return
+        self.connecting = False
+        self._set_status("Not connected", SECONDARY)
+        self._reset_connect_btn()
+        self.show_toast(msg, 3500)
+
+    def _reset_connect_btn(self):
+        self.connect_btn.configure(text="Connect", fg_color=BLUE, text_color="white",
+                                   hover_color=BLUE_DOWN)
+
+    def _on_connected(self, sid, client, name, host_text, code):
+        if sid != self.session:
+            return
+        self.connecting = False
+        self.connected = True
+        self.link_ok = True
+        self.client = client
+        self.phone_name = name
+        self.settings["host"] = host_text
+        self.settings["code"] = code
+        save_settings(self.settings)
+        self._set_status(f"Connected · {name}", GREEN)
+        self.connect_btn.configure(text="Disconnect", fg_color=FILL, text_color=RED,
+                                   hover_color=FILL_HOVER)
+        self.preview_label.configure(text="Starting live view…")
+        self.show_toast(f"Connected to {name}")
+        threading.Thread(target=self._stream_loop, args=(sid, client), daemon=True).start()
+        threading.Thread(target=self._poll_loop, args=(sid, client), daemon=True).start()
+
+    def disconnect(self, message=None):
+        self.session += 1
+        self.connected = False
+        self.connecting = False
+        self.client = None
+        self._set_status("Not connected", SECONDARY)
+        self.fps_label.configure(text="")
+        self._reset_connect_btn()
+        self.preview_label.configure(image=self._blank,
+                                     text="No live view\nConnect to your phone to begin")
+        if message:
+            self.show_toast(message, 3500)
+
+    # ----------------------------------------------------------- streams
+    def _stream_loop(self, sid, client):
+        while self.session == sid:
+            try:
+                with client.open_stream() as r:
+                    buf = b""
+                    frames, t0 = 0, time.time()
+                    while self.session == sid:
+                        chunk = r.read1(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while True:
+                            head_end = buf.find(b"\r\n\r\n")
+                            if head_end < 0:
+                                break
+                            m = re.search(rb"Content-Length:\s*(\d+)", buf[:head_end], re.I)
+                            if not m:
+                                buf = buf[head_end + 4:]
+                                continue
+                            n, start = int(m.group(1)), head_end + 4
+                            if len(buf) < start + n:
+                                break
+                            self._on_frame(buf[start:start + n])
+                            buf = buf[start + n:]
+                            frames += 1
+                        if len(buf) > 8_000_000:
+                            buf = b""
+                        now = time.time()
+                        if now - t0 >= 1.0:
+                            fps = frames / (now - t0)
+                            frames, t0 = 0, now
+                            self.ui(lambda f=fps: self.fps_label.configure(text=f"{f:.0f} fps"))
+            except Exception:
+                pass
+            if self.session == sid:
+                time.sleep(1.0)
+
+    def _on_frame(self, jpg):
+        try:
+            im = Image.open(io.BytesIO(jpg)).convert("RGB")
+        except Exception:
+            return
+        w, h = self.preview_size
+        scale = min(w / im.width, h / im.height)
+        if scale <= 0:
+            return
+        size = (max(1, int(im.width * scale)), max(1, int(im.height * scale)))
+        im = im.resize(size, Image.BILINEAR)
+        with self.frame_lock:
+            self.latest_frame = im
+            self.frame_new = True
+
+    def _poll_loop(self, sid, client):
+        """Fetch photos taken with the phone's own shutter, and watch the link."""
+        fails = 0
+        while self.session == sid:
+            got = False
+            try:
+                status, body, _ = client.get("/pending", timeout=8)
+                if fails >= 3:
+                    self.ui(lambda: self._link_restored(sid))
+                fails = 0
+                if status == 200 and body:
+                    self._save_photo(body, "phone")
+                    got = True
+            except urllib.error.HTTPError as e:
+                if e.code == 403:
+                    self.ui(lambda: self.disconnect("Pairing code changed on the phone")
+                            if sid == self.session else None)
+                    return
+                fails += 1
+            except Exception:
+                fails += 1
+            if fails == 3:
+                self.ui(lambda: self._link_lost(sid))
+            if not got:
+                time.sleep(1.0)
+
+    def _link_lost(self, sid):
+        if sid == self.session:
+            self.link_ok = False
+            self._set_status("Reconnecting…", ORANGE)
+
+    def _link_restored(self, sid):
+        if sid == self.session:
+            self.link_ok = True
+            self._set_status(f"Connected · {self.phone_name}", GREEN)
+
+    # ----------------------------------------------------------- capture
+    def capture(self):
+        if not self.connected or self.client is None:
+            self.show_toast("Connect to your phone first")
+            return
+        if self.capturing:
+            return
+        self.capturing = True
+        self.preview.configure(fg_color="white")
+        self.after(120, lambda: self.preview.configure(fg_color="#000000"))
+        self.show_toast("Capturing…")
+        client = self.client
+
+        def work():
+            try:
+                status, body, _ = client.get("/capture", timeout=30)
+                if status == 200 and body:
+                    self._save_photo(body, "desktop")
+                else:
+                    self.ui(lambda: self.show_toast("Capture failed"))
+            except Exception:
+                self.ui(lambda: self.show_toast("Capture failed - check the connection"))
+            finally:
+                self.ui(lambda: setattr(self, "capturing", False))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _save_photo(self, data, source):
+        folder = self.settings["folder"]
+        try:
+            os.makedirs(folder, exist_ok=True)
+            base = f"{safe_prefix(self.settings.get('prefix'))}_{datetime.now():%Y%m%d_%H%M%S}"
+            path = os.path.join(folder, base + ".jpg")
+            i = 2
+            while os.path.exists(path):
+                path = os.path.join(folder, f"{base}_{i}.jpg")
+                i += 1
+            with open(path, "wb") as f:
+                f.write(data)
+        except OSError as e:
+            self.ui(lambda: self.show_toast(f"Could not save: {e.strerror}", 4000))
+            return
+        try:
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+            thumb = ImageOps.fit(im, (128, 128))
+        except Exception:
+            thumb = Image.new("RGB", (128, 128), "#333333")
+        self.ui(lambda: self._photo_saved(path, thumb, source))
+
+    def _photo_saved(self, path, thumb, source):
+        self.saved_count += 1
+        self.count_label.configure(text=f"{self.saved_count} saved")
+        self.last_label.configure(text=os.path.basename(path))
+        where = "from phone shutter" if source == "phone" else ""
+        self.show_toast(f"Saved {os.path.basename(path)} {where}".strip())
+        if not self.thumbs:
+            for child in self.thumb_row.winfo_children():
+                child.destroy()
+        img = ctk.CTkImage(light_image=thumb, size=(58, 58))
+        btn = ctk.CTkButton(self.thumb_row, image=img, text="", width=62, height=62,
+                            corner_radius=12, fg_color="#2C2C2E", hover_color="#3A3A3C",
+                            command=lambda p=path: self._open_path(p))
+        btn.image_ref = img
+        btn.pack(side="left", padx=4)
+        self.thumbs.append(btn)
+        if len(self.thumbs) > 4:
+            self.thumbs.pop(0).destroy()
+
+    # ---------------------------------------------------------- controls
+    def _flash_changed(self, value):
+        self._control(flash=value.lower())
+
+    def flip_camera(self):
+        self._control(lens="toggle")
+
+    def _control(self, **params):
+        client = self.client
+        if not self.connected or client is None:
+            self.show_toast("Connect to your phone first")
+            return
+
+        def work():
+            try:
+                client.get("/control", timeout=5, **params)
+            except Exception:
+                self.ui(lambda: self.show_toast("Phone did not respond"))
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------ folder
+    def choose_folder(self):
+        folder = filedialog.askdirectory(initialdir=self.settings["folder"],
+                                         title="Choose where photos are saved")
+        if folder:
+            self.settings["folder"] = os.path.normpath(folder)
+            self.folder_label.configure(text=self.settings["folder"])
+            save_settings(self.settings)
+
+    def open_folder(self):
+        os.makedirs(self.settings["folder"], exist_ok=True)
+        self._open_path(self.settings["folder"])
+
+    @staticmethod
+    def _open_path(path):
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)  # noqa
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except OSError:
+            pass
+
+    def _on_close(self):
+        self.session += 1
+        self.settings["prefix"] = self.prefix_entry.get()
+        save_settings(self.settings)
+        self.destroy()
+
+
+if __name__ == "__main__":
+    App().mainloop()
