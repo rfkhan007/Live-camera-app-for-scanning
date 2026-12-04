@@ -247,7 +247,7 @@ private fun CameraScreen(controller: CameraController, server: LinkServer) {
                 )
             }
 
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = showPair,
                 enter = fadeIn() + slideInVertically { -it / 4 },
                 exit = fadeOut() + slideOutVertically { -it / 4 },
@@ -265,7 +265,7 @@ private fun CameraScreen(controller: CameraController, server: LinkServer) {
                 )
             }
 
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = banner != null,
                 enter = fadeIn(),
                 exit = fadeOut(),
