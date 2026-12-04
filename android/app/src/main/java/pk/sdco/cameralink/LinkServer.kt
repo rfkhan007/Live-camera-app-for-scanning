@@ -242,7 +242,7 @@ class LinkServer(private val context: Context) {
         try {
             while (running) {
                 try {
-                    DatagramSocket(null).use { sock ->
+                    DatagramSocket(null as java.net.SocketAddress?).use { sock ->
                         sock.reuseAddress = true
                         sock.broadcast = true
                         sock.bind(InetSocketAddress(DISCOVERY_PORT))
