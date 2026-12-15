@@ -12,6 +12,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name "SDCO Camera Link" ^
   --icon app.ico --add-data "app.ico;." ^
   --collect-all customtkinter ^
+  --hidden-import scanner ^
   camera_link_desktop.py
 if errorlevel 1 goto fail
 

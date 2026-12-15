@@ -19,20 +19,27 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
-from tkinter import filedialog
+from tkinter import BooleanVar, filedialog
 
 import customtkinter as ctk
-from PIL import Image, ImageOps
+import numpy as np
+from PIL import Image, ImageDraw, ImageOps
+
+import scanner
 
 APP_NAME = "SDCO Camera Link"
 COPYRIGHT = "Copyrights: Arif SDCO SDC Bannu"
 DEFAULT_PORT = 8765
 DISCOVERY_PORT = 45454
 
-# Longest side of the saved photo, in pixels. Photos are only ever made smaller,
-# never enlarged, and keep their shape (4:3 photos come out exactly at these sizes).
-RESOLUTIONS = {"Low": 2048, "High": 4080}
+# Photo size. Without A4, the longest side is capped (photos are only ever made
+# smaller, never enlarged, and keep their shape). With A4 on, the page is exactly
+# 1240 x 1754 (Low, 150 dpi) or 2480 x 3508 (High, 300 dpi).
+RESOLUTIONS = ["Low", "High"]
 RES_HINT = {"Low": "2048 × 1536", "High": "4080 × 3060"}
+A4_HINT = {"Low": "1240 × 1754 (150 dpi)", "High": "2480 × 3508 (300 dpi)"}
+FORMATS = ["BMP", "JPEG"]
+EXTENSION = {"BMP": ".bmp", "JPEG": ".jpg"}
 
 # iOS system colours (light appearance)
 BG = "#F2F2F7"
@@ -69,6 +76,10 @@ def load_settings():
         "host": "",
         "code": "",
         "resolution": "High",
+        "format": "BMP",
+        "a4": False,
+        "autocrop": True,
+        "filter": "Original",
     }
     try:
         with open(settings_path(), "r", encoding="utf-8") as f:
@@ -206,6 +217,10 @@ class App(ctk.CTk):
         self.frame_new = False
         self._toast_job = None
         self._preview_img = None
+        self._quad_n = None        # smoothed paper outline (0..1 coordinates) for the live view
+        self._quad_miss = 0
+        self._frame_i = 0
+        self.paper_now = False
 
         self._build()
         self.bind("<space>", self._key_capture)
@@ -297,8 +312,10 @@ class App(ctk.CTk):
         self.prefix_entry = self._entry(save, "IMG", self.settings.get("prefix", "IMG"))
         self.prefix_entry.bind("<KeyRelease>", lambda e: self.settings.__setitem__(
             "prefix", self.prefix_entry.get()))
-        ctk.CTkLabel(save, text="Saved as PREFIX_YYYYMMDD_HHMMSS.jpg", font=self.F(12),
-                     text_color=SECONDARY, anchor="w").pack(fill="x", padx=16, pady=(6, 14))
+        self.name_hint = ctk.CTkLabel(save, text="", font=self.F(12), text_color=SECONDARY,
+                                      anchor="w")
+        self.name_hint.pack(fill="x", padx=16, pady=(6, 14))
+        self._update_name_hint()
 
         cam = self._section(side, "Phone Camera")
         self._field_label(cam, "Flash")
@@ -349,20 +366,52 @@ class App(ctk.CTk):
                                   text_color="white", fg_color="#2C2C2E", corner_radius=16,
                                   height=34)
 
-        # resolution picker, top-right corner of the live view
-        if self.settings.get("resolution") not in RESOLUTIONS:
-            self.settings["resolution"] = "High"
-        self.res_seg = ctk.CTkSegmentedButton(
-            self.preview, values=list(RESOLUTIONS), command=self._resolution_changed,
-            height=30, corner_radius=15, border_width=2,
-            fg_color="#2C2C2E", selected_color="#FFD60A", selected_hover_color="#FFD60A",
-            unselected_color="#2C2C2E", unselected_hover_color="#3A3A3C",
-            text_color="white", font=self.F(12, "bold"))
-        self.res_seg.set(self.settings["resolution"])
-        self._color_res_seg()
+        # ---- controls in the corners of the live view
+        s = self.settings
+        if s.get("resolution") not in RESOLUTIONS:
+            s["resolution"] = "High"
+        if s.get("format") not in FORMATS:
+            s["format"] = "BMP"
+        if s.get("filter") not in scanner.FILTERS:
+            s["filter"] = "Original"
+
+        # top-left: image format (BMP / JPEG)
+        self.fmt_seg = self._pill_segment(FORMATS, s["format"], self._format_changed)
+        self.fmt_seg.place(x=14, y=14, anchor="nw")
+
+        # top-right: photo size (Low / High)
+        self.res_seg = self._pill_segment(RESOLUTIONS, s["resolution"], self._resolution_changed)
         self.res_seg.place(relx=1.0, x=-14, y=14, anchor="ne")
 
-        tray =ctk.CTkFrame(camera_card, fg_color=TRAY, height=118)
+        # bottom-left: A4 and Auto-crop switches
+        opts = ctk.CTkFrame(self.preview, fg_color="#2C2C2E", corner_radius=17)
+        self.a4_var = BooleanVar(value=bool(s.get("a4")))
+        self.crop_var = BooleanVar(value=bool(s.get("autocrop", True)))
+        for text, var, cmd in (("A4", self.a4_var, self._a4_toggled),
+                               ("Auto-crop", self.crop_var, self._autocrop_toggled)):
+            ctk.CTkSwitch(opts, text=text, variable=var, command=cmd, width=40,
+                          switch_width=38, switch_height=20, progress_color=GREEN,
+                          fg_color="#48484A", button_color="white", button_hover_color="#F2F2F7",
+                          text_color="white", font=self.F(12, "bold")).pack(
+                side="left", padx=(12, 4), pady=7)
+        ctk.CTkFrame(opts, width=8, height=1, fg_color="#2C2C2E").pack(side="left")
+        opts.place(x=14, rely=1.0, y=-14, anchor="sw")
+
+        # bottom-right: filter (Original, Lighten, ...)
+        flt = ctk.CTkFrame(self.preview, fg_color="#2C2C2E", corner_radius=17)
+        ctk.CTkLabel(flt, text="Filter", font=self.F(12, "bold"), text_color="#FFD60A").pack(
+            side="left", padx=(14, 0))
+        self.filter_menu = ctk.CTkOptionMenu(
+            flt, values=scanner.FILTERS, command=self._filter_changed, width=132, height=30,
+            corner_radius=15, fg_color="#2C2C2E", button_color="#2C2C2E",
+            button_hover_color="#3A3A3C", text_color="white", font=self.F(13, "bold"),
+            dropdown_fg_color="#2C2C2E", dropdown_text_color="white",
+            dropdown_hover_color="#48484A", dropdown_font=self.F(13), dynamic_resizing=False)
+        self.filter_menu.set(s["filter"])
+        self.filter_menu.pack(side="left", padx=(2, 4), pady=4)
+        flt.place(relx=1.0, x=-14, rely=1.0, y=-14, anchor="se")
+
+        tray = ctk.CTkFrame(camera_card, fg_color=TRAY, height=118)
         tray.grid(row=1, column=0, sticky="ew", padx=10, pady=10)
         tray.grid_columnconfigure((0, 2), weight=1, uniform="side")
         tray.grid_columnconfigure(1, weight=0)
@@ -552,6 +601,7 @@ class App(ctk.CTk):
             try:
                 with client.open_stream() as r:
                     buf = b""
+                    latest = None
                     frames, t0 = 0, time.time()
                     while self.session == sid:
                         chunk = r.read1(65536)
@@ -569,16 +619,21 @@ class App(ctk.CTk):
                             n, start = int(m.group(1)), head_end + 4
                             if len(buf) < start + n:
                                 break
-                            self._on_frame(buf[start:start + n])
+                            latest = buf[start:start + n]
                             buf = buf[start + n:]
                             frames += 1
+                        if latest is not None:
+                            self._on_frame(latest)      # only the newest frame is processed
+                            latest = None
                         if len(buf) > 8_000_000:
                             buf = b""
                         now = time.time()
                         if now - t0 >= 1.0:
                             fps = frames / (now - t0)
                             frames, t0 = 0, now
-                            self.ui(lambda f=fps: self.fps_label.configure(text=f"{f:.0f} fps"))
+                            found = self.paper_now and self.settings.get("autocrop", True)
+                            label = f"{'Paper detected · ' if found else ''}{fps:.0f} fps"
+                            self.ui(lambda t=label: self.fps_label.configure(text=t))
             except Exception:
                 pass
             if self.session == sid:
@@ -595,6 +650,10 @@ class App(ctk.CTk):
             return
         size = (max(1, int(im.width * scale)), max(1, int(im.height * scale)))
         im = im.resize(size, Image.BILINEAR)
+        try:
+            im = self._preview_effects(im)
+        except Exception:
+            pass                                    # never let an effect break the live view
         with self.frame_lock:
             self.latest_frame = im
             self.frame_new = True
@@ -661,72 +720,178 @@ class App(ctk.CTk):
                 self.ui(lambda: setattr(self, "capturing", False))
         threading.Thread(target=work, daemon=True).start()
 
-    # -------------------------------------------------------- resolution
-    def _resolution_changed(self, value):
-        self.settings["resolution"] = value
-        save_settings(self.settings)
-        self._color_res_seg()
-        self.res_seg.lift()
-        self.show_toast(f"Photo size: {value} · {RES_HINT[value]}")
+    # ------------------------------------------------- corner controls
+    def _pill_segment(self, values, current, command):
+        seg = ctk.CTkSegmentedButton(
+            self.preview, values=list(values), command=command, height=30, corner_radius=15,
+            border_width=2, fg_color="#2C2C2E", selected_color="#FFD60A",
+            selected_hover_color="#FFD60A", unselected_color="#2C2C2E",
+            unselected_hover_color="#3A3A3C", text_color="white", font=self.F(12, "bold"))
+        seg.set(current)
+        self._color_seg(seg, current)
+        return seg
 
-    def _color_res_seg(self):
+    @staticmethod
+    def _color_seg(seg, selected):
         # black text on the yellow selected pill, white on the others
         try:
-            for name, btn in self.res_seg._buttons_dict.items():
-                btn.configure(text_color="black" if name == self.settings["resolution"]
-                              else "white")
+            for name, btn in seg._buttons_dict.items():
+                btn.configure(text_color="black" if name == selected else "white")
         except Exception:
             pass
 
-    def _apply_resolution(self, data):
-        limit = RESOLUTIONS.get(self.settings.get("resolution", "High"))
-        if not limit:
-            return data
-        try:
-            im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
-            if max(im.size) <= limit:
-                return data
-            exif = im.info.get("exif")
-            im = im.convert("RGB")
-            im.thumbnail((limit, limit), Image.LANCZOS)
-            out = io.BytesIO()
-            if exif:
-                im.save(out, "JPEG", quality=92, optimize=True, exif=exif)
-            else:
-                im.save(out, "JPEG", quality=92, optimize=True)
-            return out.getvalue()
-        except Exception:
-            return data
+    def _res_hint(self, value):
+        return A4_HINT[value] if self.settings.get("a4") else RES_HINT[value]
 
+    def _update_name_hint(self):
+        ext = EXTENSION.get(self.settings.get("format"), ".bmp")
+        self.name_hint.configure(text=f"Saved as PREFIX_YYYYMMDD_HHMMSS{ext}")
+
+    def _format_changed(self, value):
+        self.settings["format"] = value
+        save_settings(self.settings)
+        self._color_seg(self.fmt_seg, value)
+        self._update_name_hint()
+        note = "uncompressed, large files" if value == "BMP" else "smaller files"
+        self.show_toast(f"Format: {value} · {note}")
+
+    def _resolution_changed(self, value):
+        self.settings["resolution"] = value
+        save_settings(self.settings)
+        self._color_seg(self.res_seg, value)
+        self.show_toast(f"Photo size: {value} · {self._res_hint(value)}")
+
+    def _a4_toggled(self):
+        self.settings["a4"] = bool(self.a4_var.get())
+        save_settings(self.settings)
+        if self.settings["a4"]:
+            self.show_toast(f"A4 on · Low {A4_HINT['Low']}, High {A4_HINT['High']}", 3600)
+        else:
+            self.show_toast("A4 off · normal photo size")
+
+    def _autocrop_toggled(self):
+        self.settings["autocrop"] = bool(self.crop_var.get())
+        save_settings(self.settings)
+        if not self.settings["autocrop"]:
+            self._quad_n = None
+            self.paper_now = False
+        self.show_toast("Auto-crop " + ("on · paper border is detected" if self.settings["autocrop"]
+                                        else "off · whole photo is kept"))
+
+    def _filter_changed(self, value):
+        self.settings["filter"] = value
+        save_settings(self.settings)
+        self.show_toast(f"Filter: {value}")
+
+    # ------------------------------------------------- live view effects
+    def _smooth_quad(self, q, w, h):
+        dims = np.array([w, h], np.float32)
+        if q is not None:
+            qn = q / dims
+            if self._quad_n is not None and np.abs(self._quad_n - qn).max() < 0.15:
+                self._quad_n = self._quad_n * 0.5 + qn * 0.5       # steady outline
+            else:
+                self._quad_n = qn
+            self._quad_miss = 0
+        else:
+            self._quad_miss += 1
+            if self._quad_miss > 6:
+                self._quad_n = None
+        return None if self._quad_n is None else self._quad_n * dims
+
+    def _preview_effects(self, im):
+        """Applies the chosen filter and draws the detected paper border on a live frame."""
+        flt = self.settings.get("filter", "Original")
+        border = bool(self.settings.get("autocrop", True))
+        if flt == "Original" and not border:
+            return im
+        arr = np.array(im)
+        quad = None
+        if border:
+            self._frame_i += 1
+            fw, fh = arr.shape[1], arr.shape[0]
+            if self._frame_i % 2 == 0 or self._quad_n is None:     # detect on every 2nd frame
+                quad = self._smooth_quad(scanner.find_paper(arr), fw, fh)
+            else:
+                quad = self._quad_n * np.array([fw, fh], np.float32)
+            self.paper_now = quad is not None
+        if flt != "Original":
+            arr = scanner.apply_filter(arr, flt)
+        out = Image.fromarray(arr)
+        if quad is not None:
+            pts = [(float(x), float(y)) for x, y in quad]
+            green = (52, 199, 89)
+            ov = Image.new("RGBA", out.size, (0, 0, 0, 0))
+            d = ImageDraw.Draw(ov)
+            d.polygon(pts, fill=green + (46,))
+            d.line(pts + [pts[0]], fill=green + (255,), width=3, joint="curve")
+            for x, y in pts:
+                d.ellipse([x - 6, y - 6, x + 6, y + 6], fill=(255, 255, 255, 255),
+                          outline=green + (255,), width=2)
+            out = Image.alpha_composite(out.convert("RGBA"), ov).convert("RGB")
+        return out
+
+    # ------------------------------------------------------- saving
     def _save_photo(self, data, source):
-        data = self._apply_resolution(data)
-        folder = self.settings["folder"]
+        s = self.settings
+        fmt = s.get("format") if s.get("format") in FORMATS else "BMP"
+        opts = dict(autocrop=bool(s.get("autocrop", True)), a4=bool(s.get("a4")),
+                    filt=s.get("filter", "Original"), size=s.get("resolution", "High"))
+        if opts["filt"] != "Original" or opts["a4"] or opts["autocrop"]:
+            self.ui(lambda: self.show_toast("Processing photo…", 5000))
+
+        note = ""
+        exif = None
+        try:
+            src = Image.open(io.BytesIO(data))
+            exif = src.getexif()
+            rgb = np.array(ImageOps.exif_transpose(src).convert("RGB"))
+            out, info = scanner.process_photo(rgb, **opts)
+            im = Image.fromarray(out)
+            if opts["autocrop"] or opts["a4"]:
+                note = "paper cropped" if info["paper"] else "paper not found"
+        except Exception:
+            # could not process: keep the phone's original picture untouched
+            try:
+                im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+                note = "saved without processing"
+            except Exception:
+                self.ui(lambda: self.show_toast("Could not read the photo from the phone", 4000))
+                return
+
+        folder = s["folder"]
+        ext = EXTENSION[fmt]
         try:
             os.makedirs(folder, exist_ok=True)
-            base = f"{safe_prefix(self.settings.get('prefix'))}_{datetime.now():%Y%m%d_%H%M%S}"
-            path = os.path.join(folder, base + ".jpg")
+            base = f"{safe_prefix(s.get('prefix'))}_{datetime.now():%Y%m%d_%H%M%S}"
+            path = os.path.join(folder, base + ext)
             i = 2
             while os.path.exists(path):
-                path = os.path.join(folder, f"{base}_{i}.jpg")
+                path = os.path.join(folder, f"{base}_{i}{ext}")
                 i += 1
-            with open(path, "wb") as f:
-                f.write(data)
+            if fmt == "BMP":
+                im.save(path, "BMP")
+            else:
+                kwargs = dict(quality=95, subsampling=0, optimize=True)
+                if exif:
+                    try:
+                        exif[274] = 1                      # pixels are already upright
+                        kwargs["exif"] = exif.tobytes()
+                    except Exception:
+                        pass
+                im.save(path, "JPEG", **kwargs)
         except OSError as e:
             self.ui(lambda: self.show_toast(f"Could not save: {e.strerror}", 4000))
             return
-        try:
-            im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
-            thumb = ImageOps.fit(im, (128, 128))
-        except Exception:
-            thumb = Image.new("RGB", (128, 128), "#333333")
-        self.ui(lambda: self._photo_saved(path, thumb, source))
+        thumb = ImageOps.fit(im, (128, 128))
+        self.ui(lambda: self._photo_saved(path, thumb, source, note))
 
-    def _photo_saved(self, path, thumb, source):
+    def _photo_saved(self, path, thumb, source, note=""):
         self.saved_count += 1
         self.count_label.configure(text=f"{self.saved_count} saved")
         self.last_label.configure(text=os.path.basename(path))
-        where = "from phone shutter" if source == "phone" else ""
-        self.show_toast(f"Saved {os.path.basename(path)} {where}".strip())
+        extra = ", ".join(x for x in ("from phone shutter" if source == "phone" else "", note) if x)
+        self.show_toast(f"Saved {os.path.basename(path)}" + (f" · {extra}" if extra else ""), 3200)
         if not self.thumbs:
             for child in self.thumb_row.winfo_children():
                 child.destroy()
