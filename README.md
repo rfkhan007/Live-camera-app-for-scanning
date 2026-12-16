@@ -1,4 +1,4 @@
-# SDCO Camera Link
+# Live Mobile Camera Scanner
 
 Use your Android phone as a Wi-Fi camera for your computer. You see the phone's
 live camera view on the desktop, click Capture (or press Space), and each photo
