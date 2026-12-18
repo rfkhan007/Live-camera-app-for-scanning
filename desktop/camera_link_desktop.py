@@ -39,6 +39,7 @@ RESOLUTIONS = ["Low", "High"]
 RES_HINT = {"Low": "2048 × 1536", "High": "4080 × 3060"}
 A4_HINT = {"Low": "1240 × 1754 (150 dpi)", "High": "2480 × 3508 (300 dpi)"}
 FORMATS = ["BMP", "JPEG"]
+BMP_NOTE = "BMP files are kept near 2 MB (resolution is lowered to fit)"
 EXTENSION = {"BMP": ".bmp", "JPEG": ".jpg"}
 
 # iOS system colours (light appearance)
@@ -79,7 +80,7 @@ def load_settings():
         "format": "BMP",
         "a4": False,
         "autocrop": True,
-        "filter": "Original",
+        "filter": "Lighten",
     }
     try:
         with open(settings_path(), "r", encoding="utf-8") as f:
@@ -178,6 +179,16 @@ class PhoneClient:
         return urllib.request.urlopen(req, timeout=6)
 
 
+def safe_folder_name(text):
+    """A name that is valid as a Windows folder; empty -> a dated default."""
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", text or "").strip().rstrip(". ")
+    return text[:80] or default_session_name()
+
+
+def default_session_name():
+    return f"Scan_{datetime.now():%Y%m%d_%H%M}"
+
+
 def safe_prefix(text):
     text = re.sub(r"[^A-Za-z0-9 _\-]", "", text or "").strip()
     return text or "IMG"
@@ -221,6 +232,10 @@ class App(ctk.CTk):
         self._quad_miss = 0
         self._frame_i = 0
         self.paper_now = False
+        self._thumb_t = 0.0
+        self._thumb_imgs = {}      # filter name -> PIL thumbnail (made on the stream thread)
+        self._thumb_new = False
+        self.filter_btns = {}
 
         self._build()
         self.bind("<space>", self._key_capture)
@@ -314,20 +329,13 @@ class App(ctk.CTk):
             "prefix", self.prefix_entry.get()))
         self.name_hint = ctk.CTkLabel(save, text="", font=self.F(12), text_color=SECONDARY,
                                       anchor="w")
-        self.name_hint.pack(fill="x", padx=16, pady=(6, 14))
+        self.name_hint.pack(fill="x", padx=16, pady=(6, 0))
+        self._field_label(save, "Session folder (new one every connection)")
+        self.session_entry = self._entry(save, "Scan_YYYYMMDD_HHMM", "")
+        self.session_hint = ctk.CTkLabel(save, text="Rename it any time while scanning.",
+                                         font=self.F(12), text_color=SECONDARY, anchor="w")
+        self.session_hint.pack(fill="x", padx=16, pady=(6, 14))
         self._update_name_hint()
-
-        cam = self._section(side, "Phone Camera")
-        self._field_label(cam, "Flash")
-        self.flash_seg = ctk.CTkSegmentedButton(
-            cam, values=["Off", "Auto", "On"], command=self._flash_changed, height=34,
-            corner_radius=9, fg_color=FILL, selected_color=CARD, selected_hover_color=CARD,
-            unselected_color=FILL, unselected_hover_color=FILL_HOVER, text_color=LABEL,
-            font=self.F(13, "bold"))
-        self.flash_seg.set("Off")
-        self.flash_seg.pack(fill="x", padx=16)
-        self._button(cam, "Flip Camera", self.flip_camera, primary=False, height=38).pack(
-            fill="x", padx=16, pady=14)
 
         ctk.CTkLabel(side, text="Tip: press Space to capture. Photos taken with the phone's\n"
                                 "own shutter button are saved here too.",
@@ -372,8 +380,11 @@ class App(ctk.CTk):
             s["resolution"] = "High"
         if s.get("format") not in FORMATS:
             s["format"] = "BMP"
-        if s.get("filter") not in scanner.FILTERS:
-            s["filter"] = "Original"
+        if not s.get("filter_v2"):                      # older versions had other filters
+            s["filter"] = "Lighten"
+            s["filter_v2"] = True
+        if s.get("filter") not in scanner.FILTERS + ["Original"]:
+            s["filter"] = "Lighten"
 
         # top-left: image format (BMP / JPEG)
         self.fmt_seg = self._pill_segment(FORMATS, s["format"], self._format_changed)
@@ -397,19 +408,34 @@ class App(ctk.CTk):
         ctk.CTkFrame(opts, width=8, height=1, fg_color="#2C2C2E").pack(side="left")
         opts.place(x=14, rely=1.0, y=-14, anchor="sw")
 
-        # bottom-right: filter (Original, Lighten, ...)
-        flt = ctk.CTkFrame(self.preview, fg_color="#2C2C2E", corner_radius=17)
-        ctk.CTkLabel(flt, text="Filter", font=self.F(12, "bold"), text_color="#FFD60A").pack(
-            side="left", padx=(14, 0))
-        self.filter_menu = ctk.CTkOptionMenu(
-            flt, values=scanner.FILTERS, command=self._filter_changed, width=132, height=30,
-            corner_radius=15, fg_color="#2C2C2E", button_color="#2C2C2E",
-            button_hover_color="#3A3A3C", text_color="white", font=self.F(13, "bold"),
-            dropdown_fg_color="#2C2C2E", dropdown_text_color="white",
-            dropdown_hover_color="#48484A", dropdown_font=self.F(13), dynamic_resizing=False)
-        self.filter_menu.set(s["filter"])
-        self.filter_menu.pack(side="left", padx=(2, 4), pady=4)
+        # top-centre: phone flash toggle + flip camera
+        cam = ctk.CTkFrame(self.preview, fg_color="#2C2C2E", corner_radius=17)
+        self.flash_var = BooleanVar(value=False)
+        ctk.CTkSwitch(cam, text="Flash", variable=self.flash_var, command=self._flash_toggled,
+                      width=40, switch_width=38, switch_height=20, progress_color="#FFD60A",
+                      fg_color="#48484A", button_color="white", button_hover_color="#F2F2F7",
+                      text_color="white", font=self.F(12, "bold")).pack(
+            side="left", padx=(12, 6), pady=7)
+        ctk.CTkFrame(cam, width=1, height=18, fg_color="#48484A").pack(side="left", pady=8)
+        ctk.CTkButton(cam, text="⟲  Flip camera", command=self.flip_camera, width=104, height=26,
+                      corner_radius=13, fg_color="#2C2C2E", hover_color="#3A3A3C",
+                      text_color="white", font=self.F(12, "bold")).pack(
+            side="left", padx=(6, 6), pady=4)
+        cam.place(relx=0.5, y=14, anchor="n")
+
+        # bottom-right: filter thumbnails (Lighten, Magic Color, Enhance)
+        flt = ctk.CTkFrame(self.preview, fg_color="#2C2C2E", corner_radius=16)
+        for name in scanner.FILTERS:
+            btn = ctk.CTkButton(
+                flt, text=name, image=self._blank, compound="top", width=74, height=108,
+                corner_radius=11, fg_color="#1C1C1E", hover_color="#3A3A3C",
+                border_width=3, border_color="#1C1C1E", text_color="white",
+                font=self.F(11, "bold"), command=lambda n=name: self._filter_clicked(n))
+            btn.pack(side="left", padx=(8, 0), pady=8)
+            self.filter_btns[name] = btn
+        ctk.CTkFrame(flt, width=8, height=1, fg_color="#2C2C2E").pack(side="left")
         flt.place(relx=1.0, x=-14, rely=1.0, y=-14, anchor="se")
+        self._mark_filter()
 
         tray = ctk.CTkFrame(camera_card, fg_color=TRAY, height=118)
         tray.grid(row=1, column=0, sticky="ew", padx=10, pady=10)
@@ -456,6 +482,15 @@ class App(ctk.CTk):
         if img is not None and self.connected:
             self._preview_img = ctk.CTkImage(light_image=img, size=img.size)
             self.preview_label.configure(image=self._preview_img, text="")
+        if self._thumb_new:
+            with self.frame_lock:
+                thumbs, self._thumb_new = dict(self._thumb_imgs), False
+            for name, pil in thumbs.items():
+                btn = self.filter_btns.get(name)
+                if btn is not None:
+                    ci = ctk.CTkImage(light_image=pil, size=pil.size)
+                    btn.configure(image=ci)
+                    btn.image_ref = ci
         self.after(25, self._tick)
 
     def _preview_resized(self, event):
@@ -463,7 +498,7 @@ class App(ctk.CTk):
 
     def show_toast(self, text, ms=2400):
         self.toast.configure(text=f"   {text}   ")
-        self.toast.place(relx=0.5, y=18, anchor="n")
+        self.toast.place(relx=0.5, y=62, anchor="n")
         self.toast.lift()
         if self._toast_job:
             self.after_cancel(self._toast_job)
@@ -578,6 +613,7 @@ class App(ctk.CTk):
         self.connect_btn.configure(text="Disconnect", fg_color=FILL, text_color=RED,
                                    hover_color=FILL_HOVER)
         self.preview_label.configure(text="Starting live view…")
+        self._new_session_folder()
         self.show_toast(f"Connected to {name}")
         threading.Thread(target=self._stream_loop, args=(sid, client), daemon=True).start()
         threading.Thread(target=self._poll_loop, args=(sid, client), daemon=True).start()
@@ -752,14 +788,19 @@ class App(ctk.CTk):
         save_settings(self.settings)
         self._color_seg(self.fmt_seg, value)
         self._update_name_hint()
-        note = "uncompressed, large files" if value == "BMP" else "smaller files"
-        self.show_toast(f"Format: {value} · {note}")
+        if value == "BMP":
+            self.show_toast("Format: BMP · about 2 MB per photo", 3200)
+        else:
+            self.show_toast("Format: JPEG · follows the Low / High size")
 
     def _resolution_changed(self, value):
         self.settings["resolution"] = value
         save_settings(self.settings)
         self._color_seg(self.res_seg, value)
-        self.show_toast(f"Photo size: {value} · {self._res_hint(value)}")
+        if self.settings.get("format") == "BMP":
+            self.show_toast("BMP is kept near 2 MB · Low / High applies to JPEG", 3400)
+        else:
+            self.show_toast(f"Photo size: {value} · {self._res_hint(value)}")
 
     def _a4_toggled(self):
         self.settings["a4"] = bool(self.a4_var.get())
@@ -778,10 +819,18 @@ class App(ctk.CTk):
         self.show_toast("Auto-crop " + ("on · paper border is detected" if self.settings["autocrop"]
                                         else "off · whole photo is kept"))
 
-    def _filter_changed(self, value):
-        self.settings["filter"] = value
+    def _filter_clicked(self, name):
+        # tapping the selected filter again switches filtering off
+        self.settings["filter"] = "Original" if self.settings.get("filter") == name else name
         save_settings(self.settings)
-        self.show_toast(f"Filter: {value}")
+        self._mark_filter()
+        flt = self.settings["filter"]
+        self.show_toast("Filter off · original colours" if flt == "Original" else f"Filter: {flt}")
+
+    def _mark_filter(self):
+        cur = self.settings.get("filter")
+        for name, btn in self.filter_btns.items():
+            btn.configure(border_color="#FFD60A" if name == cur else "#1C1C1E")
 
     # ------------------------------------------------- live view effects
     def _smooth_quad(self, q, w, h):
@@ -799,22 +848,48 @@ class App(ctk.CTk):
                 self._quad_n = None
         return None if self._quad_n is None else self._quad_n * dims
 
+    def _make_thumbs(self, arr, quad):
+        """Small previews of the three filters on the (cropped) page, refreshed ~3x a second."""
+        now = time.time()
+        if now - self._thumb_t < 0.35:
+            return
+        self._thumb_t = now
+        try:
+            tw, th = 60, 80
+            if quad is not None:
+                rw, rh = scanner.rectified_size(quad)
+                k = 160.0 / max(rw, rh)
+                base = scanner.warp(arr, quad, max(8, int(rw * k)), max(8, int(rh * k)))
+            else:
+                base = arr
+            base = scanner.fit_on_canvas(base, tw * 2, th * 2)
+            out = {}
+            for name in scanner.FILTERS:
+                f = scanner.apply_filter(base, name)
+                out[name] = Image.fromarray(f).resize((tw, th), Image.LANCZOS)
+            with self.frame_lock:
+                self._thumb_imgs = out
+                self._thumb_new = True
+        except Exception:
+            pass
+
     def _preview_effects(self, im):
         """Applies the chosen filter and draws the detected paper border on a live frame."""
         flt = self.settings.get("filter", "Original")
         border = bool(self.settings.get("autocrop", True))
-        if flt == "Original" and not border:
-            return im
         arr = np.array(im)
+        fw, fh = arr.shape[1], arr.shape[0]
         quad = None
         if border:
             self._frame_i += 1
-            fw, fh = arr.shape[1], arr.shape[0]
-            if self._frame_i % 2 == 0 or self._quad_n is None:     # detect on every 2nd frame
-                quad = self._smooth_quad(scanner.find_paper(arr), fw, fh)
+            if self._frame_i % 3 == 0 or self._quad_n is None:     # detect on every 3rd frame
+                quad = self._smooth_quad(scanner.find_paper(arr, work=320), fw, fh)
             else:
                 quad = self._quad_n * np.array([fw, fh], np.float32)
             self.paper_now = quad is not None
+        self._make_thumbs(arr, quad)
+        if flt == "Original" and quad is None:
+            return im
         if flt != "Original":
             arr = scanner.apply_filter(arr, flt)
         out = Image.fromarray(arr)
@@ -836,7 +911,8 @@ class App(ctk.CTk):
         s = self.settings
         fmt = s.get("format") if s.get("format") in FORMATS else "BMP"
         opts = dict(autocrop=bool(s.get("autocrop", True)), a4=bool(s.get("a4")),
-                    filt=s.get("filter", "Original"), size=s.get("resolution", "High"))
+                    filt=s.get("filter", "Original"), size=s.get("resolution", "High"),
+                    fmt=fmt)
         if opts["filt"] != "Original" or opts["a4"] or opts["autocrop"]:
             self.ui(lambda: self.show_toast("Processing photo…", 5000))
 
@@ -850,6 +926,8 @@ class App(ctk.CTk):
             im = Image.fromarray(out)
             if opts["autocrop"] or opts["a4"]:
                 note = "paper cropped" if info["paper"] else "paper not found"
+            if info.get("reduced") or (fmt == "BMP" and info["paper"]):
+                note = (note + ", " if note else "") + "~2 MB"
         except Exception:
             # could not process: keep the phone's original picture untouched
             try:
@@ -859,7 +937,7 @@ class App(ctk.CTk):
                 self.ui(lambda: self.show_toast("Could not read the photo from the phone", 4000))
                 return
 
-        folder = s["folder"]
+        folder = self.session_dir()
         ext = EXTENSION[fmt]
         try:
             os.makedirs(folder, exist_ok=True)
@@ -906,8 +984,10 @@ class App(ctk.CTk):
             self.thumbs.pop(0).destroy()
 
     # ---------------------------------------------------------- controls
-    def _flash_changed(self, value):
-        self._control(flash=value.lower())
+    def _flash_toggled(self):
+        if not self.connected:
+            self.flash_var.set(False)
+        self._control(flash="on" if self.flash_var.get() else "off")
 
     def flip_camera(self):
         self._control(lens="toggle")
@@ -934,9 +1014,31 @@ class App(ctk.CTk):
             self.folder_label.configure(text=self.settings["folder"])
             save_settings(self.settings)
 
+    def session_dir(self):
+        """<save folder>/<session folder name typed in the sidebar> (name is read at save time)."""
+        name = safe_folder_name(self.session_entry.get())
+        path = os.path.join(self.settings["folder"], name)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def _new_session_folder(self):
+        """Every connection starts a fresh folder; the name can be changed while scanning."""
+        self.session_entry.delete(0, "end")
+        self.session_entry.insert(0, default_session_name())
+        self.saved_count = 0
+        self.count_label.configure(text="0 saved")
+        try:
+            self.session_dir()
+        except OSError:
+            pass
+
     def open_folder(self):
-        os.makedirs(self.settings["folder"], exist_ok=True)
-        self._open_path(self.settings["folder"])
+        try:
+            path = self.session_dir() if self.connected else self.settings["folder"]
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            path = self.settings["folder"]
+        self._open_path(path)
 
     @staticmethod
     def _open_path(path):
