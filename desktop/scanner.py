@@ -3,7 +3,7 @@ Scanner engine for SDCO Camera Link:
   * intelligent paper border detection (several cues, scored candidates, line-fitted corners)
   * perspective correction (crop + straighten), optionally onto an A4 page
   * CamScanner-style filters: Lighten, Magic Color, Enhance
-  * size limiting (BMP files are kept near 2 MB)
+  * size limiting (BMP files are kept near 5 MB / 8 MB)
 
 All images are numpy uint8 arrays in RGB order, shape (height, width, 3).
 
@@ -19,7 +19,9 @@ A4_PIXELS = {"Low": (1240, 1754), "High": (2480, 3508)}
 # Longest side when A4 is off (photos are only ever shrunk, never enlarged) (JPEG)
 LIMITS = {"Low": 2048, "High": 4080}
 # BMP is uncompressed (3 bytes per pixel), so its size is capped by lowering the resolution.
-BMP_TARGET_BYTES = 2_000_000
+BMP_TARGET_BYTES = {"Low": 5_000_000, "High": 8_000_000}
+# JPEG keeps the Low/High resolution; its quality is tuned to land near these sizes.
+JPEG_TARGET_BYTES = {"Low": 3_500_000, "High": 5_000_000}
 
 FILTERS = ["Lighten", "Magic Color", "Enhance"]
 
@@ -324,7 +326,7 @@ def bmp_size_bytes(w, h):
     return 54 + ((w * 3 + 3) // 4 * 4) * h
 
 
-def fit_bmp_budget(rgb, target=BMP_TARGET_BYTES):
+def fit_bmp_budget(rgb, target):
     """Reduce the resolution (keeping the shape) until a 24-bit BMP is about `target` bytes."""
     h, w = rgb.shape[:2]
     if bmp_size_bytes(w, h) <= target * 1.04:
@@ -405,8 +407,8 @@ def apply_filter(rgb, name):
 def process_photo(rgb, autocrop=True, a4=False, filt="None", size="High", fmt="JPEG"):
     """Full pipeline for a captured photo. Returns (rgb_image, info_dict).
 
-    fmt="BMP" keeps the result near 2 MB by lowering the resolution (the Low/High
-    choice then no longer matters); fmt="JPEG" follows Low/High."""
+    fmt="BMP" lowers the resolution until the file is about 5 MB (Low) / 8 MB (High);
+    fmt="JPEG" keeps the Low/High resolution (quality is tuned when saving)."""
     info = {"paper": False, "a4": bool(a4), "reduced": False}
     quad = find_paper(rgb, work=800) if autocrop else None
     if quad is not None:
@@ -419,7 +421,7 @@ def process_photo(rgb, autocrop=True, a4=False, filt="None", size="High", fmt="J
             s = min(1.0, LIMITS[size] / float(max(rw, rh)))
             out_w, out_h = max(1, int(round(rw * s))), max(1, int(round(rh * s)))
         if fmt == "BMP":                                            # never build more than we keep
-            s = math.sqrt(BMP_TARGET_BYTES / (3.0 * out_w * out_h))
+            s = math.sqrt(BMP_TARGET_BYTES[size] / (3.0 * out_w * out_h))
             if s < 1.0:
                 out_w, out_h = max(1, int(out_w * s)), max(1, int(out_h * s))
         out = warp(rgb, quad, out_w, out_h)
@@ -431,6 +433,6 @@ def process_photo(rgb, autocrop=True, a4=False, filt="None", size="High", fmt="J
         out = shrink_to(rgb, LIMITS[size])
     if fmt == "BMP":
         before = out.shape[:2]
-        out = fit_bmp_budget(out)
+        out = fit_bmp_budget(out, BMP_TARGET_BYTES[size])
         info["reduced"] = out.shape[:2] != before
     return apply_filter(out, filt), info

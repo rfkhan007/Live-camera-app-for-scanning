@@ -39,7 +39,11 @@ RESOLUTIONS = ["Low", "High"]
 RES_HINT = {"Low": "2048 × 1536", "High": "4080 × 3060"}
 A4_HINT = {"Low": "1240 × 1754 (150 dpi)", "High": "2480 × 3508 (300 dpi)"}
 FORMATS = ["BMP", "JPEG"]
-BMP_NOTE = "BMP files are kept near 2 MB (resolution is lowered to fit)"
+# Target file sizes (MB). JPEG keeps the Low/High resolution and its quality is tuned;
+# BMP is uncompressed, so its resolution is lowered to land near the target.
+SIZE_MB = {("BMP", "Low"): 5, ("BMP", "High"): 8, ("JPEG", "Low"): 3.5, ("JPEG", "High"): 5}
+FILTER_CHOICES = ["Original"] + scanner.FILTERS
+FILTER_LABEL = {"Original": "Normal", "Lighten": "Lighten", "Magic Color": "Magic", "Enhance": "Enhance"}
 EXTENSION = {"BMP": ".bmp", "JPEG": ".jpg"}
 
 # iOS system colours (light appearance)
@@ -189,6 +193,27 @@ def default_session_name():
     return f"Scan_{datetime.now():%Y%m%d_%H%M}"
 
 
+def jpeg_to_size(im, target, kwargs):
+    """Encode as JPEG with the highest quality (40-95) that stays within ~target bytes."""
+    def enc(q):
+        b = io.BytesIO()
+        im.save(b, "JPEG", quality=q, **kwargs)
+        return b.getvalue()
+    best = enc(95)
+    if len(best) <= target * 1.05:
+        return best
+    lo, hi = 40, 95
+    best = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        data = enc(mid)
+        if len(data) <= target * 1.05:
+            best, lo = data, mid + 1
+        else:
+            hi = mid - 1
+    return best if best is not None else enc(40)
+
+
 def safe_prefix(text):
     text = re.sub(r"[^A-Za-z0-9 _\-]", "", text or "").strip()
     return text or "IMG"
@@ -236,8 +261,13 @@ class App(ctk.CTk):
         self._thumb_imgs = {}      # filter name -> PIL thumbnail (made on the stream thread)
         self._thumb_new = False
         self.filter_btns = {}
+        self._raw = None           # newest decoded frame, waiting for the effects thread
+        self._raw_event = threading.Event()
+        self._disp_size = (900, 560)
+        self._last_detect = 0.0
 
         self._build()
+        threading.Thread(target=self._effects_loop, daemon=True).start()
         self.bind("<space>", self._key_capture)
         self.bind("<Return>", self._key_capture)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -383,7 +413,7 @@ class App(ctk.CTk):
         if not s.get("filter_v2"):                      # older versions had other filters
             s["filter"] = "Lighten"
             s["filter_v2"] = True
-        if s.get("filter") not in scanner.FILTERS + ["Original"]:
+        if s.get("filter") not in FILTER_CHOICES:
             s["filter"] = "Lighten"
 
         # top-left: image format (BMP / JPEG)
@@ -424,16 +454,16 @@ class App(ctk.CTk):
         cam.place(relx=0.5, y=14, anchor="n")
 
         # bottom-right: filter thumbnails (Lighten, Magic Color, Enhance)
-        flt = ctk.CTkFrame(self.preview, fg_color="#2C2C2E", corner_radius=16)
-        for name in scanner.FILTERS:
+        flt = ctk.CTkFrame(self.preview, fg_color="#2C2C2E", corner_radius=12)
+        for name in FILTER_CHOICES:
             btn = ctk.CTkButton(
-                flt, text=name, image=self._blank, compound="top", width=74, height=108,
-                corner_radius=11, fg_color="#1C1C1E", hover_color="#3A3A3C",
-                border_width=3, border_color="#1C1C1E", text_color="white",
-                font=self.F(11, "bold"), command=lambda n=name: self._filter_clicked(n))
-            btn.pack(side="left", padx=(8, 0), pady=8)
+                flt, text=FILTER_LABEL[name], image=self._blank, compound="top", width=46,
+                height=64, corner_radius=8, fg_color="#1C1C1E", hover_color="#3A3A3C",
+                border_width=2, border_color="#1C1C1E", text_color="white", text_color_disabled="white",
+                font=self.F(8, "bold"), command=lambda n=name: self._filter_clicked(n))
+            btn.pack(side="left", padx=(5, 0), pady=5)
             self.filter_btns[name] = btn
-        ctk.CTkFrame(flt, width=8, height=1, fg_color="#2C2C2E").pack(side="left")
+        ctk.CTkFrame(flt, width=5, height=1, fg_color="#2C2C2E").pack(side="left")
         flt.place(relx=1.0, x=-14, rely=1.0, y=-14, anchor="se")
         self._mark_filter()
 
@@ -480,7 +510,8 @@ class App(ctk.CTk):
             if self.frame_new:
                 img, self.frame_new = self.latest_frame, False
         if img is not None and self.connected:
-            self._preview_img = ctk.CTkImage(light_image=img, size=img.size)
+            pil, size = img
+            self._preview_img = ctk.CTkImage(light_image=pil, size=size)
             self.preview_label.configure(image=self._preview_img, text="")
         if self._thumb_new:
             with self.frame_lock:
@@ -676,8 +707,12 @@ class App(ctk.CTk):
                 time.sleep(1.0)
 
     def _on_frame(self, jpg):
+        """Stream thread: decode only. Heavy effects run on another thread, so the
+        stream is always read at full speed and the picture never falls behind."""
         try:
-            im = Image.open(io.BytesIO(jpg)).convert("RGB")
+            im = Image.open(io.BytesIO(jpg))
+            im.draft("RGB", (self.preview_size[0] * 2, self.preview_size[1] * 2))  # fast JPEG decode
+            im = im.convert("RGB")
         except Exception:
             return
         w, h = self.preview_size
@@ -686,13 +721,26 @@ class App(ctk.CTk):
             return
         size = (max(1, int(im.width * scale)), max(1, int(im.height * scale)))
         im = im.resize(size, Image.BILINEAR)
-        try:
-            im = self._preview_effects(im)
-        except Exception:
-            pass                                    # never let an effect break the live view
         with self.frame_lock:
-            self.latest_frame = im
-            self.frame_new = True
+            self._raw = im
+        self._raw_event.set()
+
+    def _effects_loop(self):
+        while True:
+            self._raw_event.wait(1.0)
+            self._raw_event.clear()
+            with self.frame_lock:
+                im, self._raw = self._raw, None
+            if im is None:
+                continue
+            size = im.size
+            try:
+                out = self._preview_effects(im)
+            except Exception:
+                out = im                                # never let an effect break the live view
+            with self.frame_lock:
+                self.latest_frame = (out, size)
+                self.frame_new = True
 
     def _poll_loop(self, sid, client):
         """Fetch photos taken with the phone's own shutter, and watch the link."""
@@ -789,18 +837,20 @@ class App(ctk.CTk):
         self._color_seg(self.fmt_seg, value)
         self._update_name_hint()
         if value == "BMP":
-            self.show_toast("Format: BMP · about 2 MB per photo", 3200)
+            self.show_toast("Format: BMP · Low ≈ 5 MB, High ≈ 8 MB", 3200)
         else:
-            self.show_toast("Format: JPEG · follows the Low / High size")
+            self.show_toast("Format: JPEG · Low ≈ 3.5 MB, High ≈ 5 MB", 3200)
 
     def _resolution_changed(self, value):
         self.settings["resolution"] = value
         save_settings(self.settings)
         self._color_seg(self.res_seg, value)
-        if self.settings.get("format") == "BMP":
-            self.show_toast("BMP is kept near 2 MB · Low / High applies to JPEG", 3400)
+        fmt = self.settings.get("format", "BMP")
+        mb = SIZE_MB[(fmt, value)]
+        if fmt == "BMP":
+            self.show_toast(f"Photo size: {value} · BMP ≈ {mb:g} MB")
         else:
-            self.show_toast(f"Photo size: {value} · {self._res_hint(value)}")
+            self.show_toast(f"Photo size: {value} · {self._res_hint(value)} · ≈ {mb:g} MB", 3200)
 
     def _a4_toggled(self):
         self.settings["a4"] = bool(self.a4_var.get())
@@ -820,15 +870,15 @@ class App(ctk.CTk):
                                         else "off · whole photo is kept"))
 
     def _filter_clicked(self, name):
-        # tapping the selected filter again switches filtering off
+        # tapping the selected filter again goes back to Normal
         self.settings["filter"] = "Original" if self.settings.get("filter") == name else name
         save_settings(self.settings)
         self._mark_filter()
         flt = self.settings["filter"]
-        self.show_toast("Filter off · original colours" if flt == "Original" else f"Filter: {flt}")
+        self.show_toast("Normal view · no filter" if flt == "Original" else f"Filter: {flt}")
 
     def _mark_filter(self):
-        cur = self.settings.get("filter")
+        cur = self.settings.get("filter", "Original")
         for name, btn in self.filter_btns.items():
             btn.configure(border_color="#FFD60A" if name == cur else "#1C1C1E")
 
@@ -849,22 +899,22 @@ class App(ctk.CTk):
         return None if self._quad_n is None else self._quad_n * dims
 
     def _make_thumbs(self, arr, quad):
-        """Small previews of the three filters on the (cropped) page, refreshed ~3x a second."""
+        """Small previews (Normal + the three filters) of the cropped page, ~2x a second."""
         now = time.time()
-        if now - self._thumb_t < 0.35:
+        if now - self._thumb_t < 0.5:
             return
         self._thumb_t = now
         try:
-            tw, th = 60, 80
+            tw, th = 30, 40
             if quad is not None:
                 rw, rh = scanner.rectified_size(quad)
-                k = 160.0 / max(rw, rh)
+                k = 120.0 / max(rw, rh)
                 base = scanner.warp(arr, quad, max(8, int(rw * k)), max(8, int(rh * k)))
             else:
                 base = arr
-            base = scanner.fit_on_canvas(base, tw * 2, th * 2)
+            base = scanner.fit_on_canvas(base, tw * 3, th * 3)
             out = {}
-            for name in scanner.FILTERS:
+            for name in FILTER_CHOICES:
                 f = scanner.apply_filter(base, name)
                 out[name] = Image.fromarray(f).resize((tw, th), Image.LANCZOS)
             with self.frame_lock:
@@ -874,17 +924,21 @@ class App(ctk.CTk):
             pass
 
     def _preview_effects(self, im):
-        """Applies the chosen filter and draws the detected paper border on a live frame."""
+        """Filter + green paper outline for the live view. Works on a reduced copy
+        (at most 640 px wide) so it stays fast; the screen scales it back up."""
         flt = self.settings.get("filter", "Original")
         border = bool(self.settings.get("autocrop", True))
+        if im.width > 640:
+            im = im.resize((640, max(1, round(im.height * 640 / im.width))), Image.BILINEAR)
         arr = np.array(im)
         fw, fh = arr.shape[1], arr.shape[0]
         quad = None
         if border:
-            self._frame_i += 1
-            if self._frame_i % 3 == 0 or self._quad_n is None:     # detect on every 3rd frame
+            now = time.time()
+            if now - self._last_detect > 0.2 or self._quad_n is None:   # detect ~5x a second
+                self._last_detect = now
                 quad = self._smooth_quad(scanner.find_paper(arr, work=320), fw, fh)
-            else:
+            elif self._quad_n is not None:
                 quad = self._quad_n * np.array([fw, fh], np.float32)
             self.paper_now = quad is not None
         self._make_thumbs(arr, quad)
@@ -899,9 +953,9 @@ class App(ctk.CTk):
             ov = Image.new("RGBA", out.size, (0, 0, 0, 0))
             d = ImageDraw.Draw(ov)
             d.polygon(pts, fill=green + (46,))
-            d.line(pts + [pts[0]], fill=green + (255,), width=3, joint="curve")
+            d.line(pts + [pts[0]], fill=green + (255,), width=2, joint="curve")
             for x, y in pts:
-                d.ellipse([x - 6, y - 6, x + 6, y + 6], fill=(255, 255, 255, 255),
+                d.ellipse([x - 5, y - 5, x + 5, y + 5], fill=(255, 255, 255, 255),
                           outline=green + (255,), width=2)
             out = Image.alpha_composite(out.convert("RGBA"), ov).convert("RGB")
         return out
@@ -926,8 +980,6 @@ class App(ctk.CTk):
             im = Image.fromarray(out)
             if opts["autocrop"] or opts["a4"]:
                 note = "paper cropped" if info["paper"] else "paper not found"
-            if info.get("reduced") or (fmt == "BMP" and info["paper"]):
-                note = (note + ", " if note else "") + "~2 MB"
         except Exception:
             # could not process: keep the phone's original picture untouched
             try:
@@ -950,17 +1002,24 @@ class App(ctk.CTk):
             if fmt == "BMP":
                 im.save(path, "BMP")
             else:
-                kwargs = dict(quality=95, subsampling=0, optimize=True)
+                kwargs = dict(subsampling=0)
                 if exif:
                     try:
                         exif[274] = 1                      # pixels are already upright
                         kwargs["exif"] = exif.tobytes()
                     except Exception:
                         pass
-                im.save(path, "JPEG", **kwargs)
+                data_out = jpeg_to_size(im, SIZE_MB[("JPEG", opts["size"])] * 1e6, kwargs)
+                with open(path, "wb") as f:
+                    f.write(data_out)
         except OSError as e:
-            self.ui(lambda: self.show_toast(f"Could not save: {e.strerror}", 4000))
+            msg = e.strerror or str(e)
+            self.ui(lambda: self.show_toast(f"Could not save: {msg}", 4000))
             return
+        try:
+            note = (note + ", " if note else "") + f"{os.path.getsize(path) / 1e6:.1f} MB"
+        except OSError:
+            pass
         thumb = ImageOps.fit(im, (128, 128))
         self.ui(lambda: self._photo_saved(path, thumb, source, note))
 
